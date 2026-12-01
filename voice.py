@@ -26,6 +26,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RATE = 16000
@@ -54,6 +55,7 @@ DEFAULTS = {
     "agent_timeout_s": 1800,
     "speak": True,
     "max_spoken_chars": 400,
+    "brain_queue": "~/.config/brain/voice.json",  # Brain's open page reads this file for "show me ...", "pin that", ...
 }
 
 VOICE_NOTE = ("This task was dictated by voice and transcribed automatically, so words may be misheard. If the request "
@@ -65,6 +67,9 @@ WAKE = re.compile(r"\b(?:hey|hi|okay|ok|a)[\s,.!?-]+(?:claude|claud|clawed|cloud
 CAPTURE = re.compile(r"^(?:(?:take|make|add)\s+an?\s+)?(note|idea|to[\s-]?do)\b[\s,.:;-]*(?:that\s+)?(.*)$", re.I | re.S)
 REMIND = re.compile(r"^remind\s+me\s+to\s+(.*)$", re.I | re.S)
 FOLLOW = re.compile(r"^(?:also|and|follow\s+up|continue)\b[\s,.:;-]*", re.I)
+PAGE = re.compile(r"^(?:(?P<pin>pin\s+(?:that|those|it|them))|(?P<today>go\s+back|back\s+to\s+today|back|show\s+me\s+today|show\s+today|today)"
+                  r"|(?P<all>show\s+me\s+everything|show\s+everything|show\s+all\s+panels|all\s+panels))[\s.!?]*$", re.I)
+VIEW = re.compile(r"^(?:show\s+me|pull\s+up|put\s+up)\b[\s,.:;-]*(.*)$", re.I | re.S)
 
 log = logging.getLogger("voice")
 
@@ -76,6 +81,7 @@ def load_config(path):
             cfg.update(json.load(f))
     cfg["inbox"] = os.path.expanduser(cfg["inbox"] or os.path.join(HERE, "inbox.md"))
     cfg["claude_cwd"] = os.path.expanduser(cfg["claude_cwd"] or "~")
+    cfg["brain_queue"] = os.path.expanduser(cfg["brain_queue"])
     return cfg
 
 
@@ -88,7 +94,7 @@ def parse_wake(text):
 
 
 def route(request):
-    """("capture", kind, text) | ("claude", prompt, follow_up)."""
+    """("capture", kind, text) | ("page", cmd) with cmd pin/today/all | ("view", question) | ("claude", prompt, follow_up)."""
     request = request.strip()
     m = REMIND.match(request)
     if m and m.group(1).strip():
@@ -97,10 +103,32 @@ def route(request):
     if m and m.group(2).strip():
         kind = m.group(1).lower()
         return ("capture", "todo" if kind.startswith("to") else kind, m.group(2).strip())
+    m = PAGE.match(request)
+    if m:
+        return ("page", m.lastgroup)
+    m = VIEW.match(request)
+    if m and m.group(1).strip():
+        return ("view", m.group(1).strip())
     m = FOLLOW.match(request)
     if m and request[m.end():].strip():
         return ("claude", request[m.end():].strip(), True)
     return ("claude", request, False)
+
+
+def queue_page(path, cmd, q=""):
+    """Adds a request for Brain's open page (read by GET /api/voice). Keeps the last 10; written atomically."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            entries = json.load(f)
+    except (OSError, ValueError):
+        entries = []
+    if not isinstance(entries, list):
+        entries = []
+    entries.append({"id": uuid.uuid4().hex, "at": time.time(), "cmd": cmd, "q": " ".join(q.split())[:300]})
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(entries[-10:], f)
+    os.replace(path + ".tmp", path)
 
 
 def append_inbox(path, kind, text):
@@ -286,6 +314,12 @@ class Handler:
         if action[0] == "capture":
             append_inbox(self.cfg["inbox"], action[1], action[2])
             self.speaker.say("Saved %s." % ("a " + action[1] if action[1] != "idea" else "an idea"))
+        elif action[0] == "page":
+            queue_page(self.cfg["brain_queue"], action[1])
+            self.speaker.say("On screen.")
+        elif action[0] == "view":
+            queue_page(self.cfg["brain_queue"], "view", action[1])
+            self.speaker.say("On screen.")
         else:
             self.agents.submit(action[1], action[2])
         return action

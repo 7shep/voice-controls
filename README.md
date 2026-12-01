@@ -10,6 +10,8 @@ I wanted to hand off tasks while mid-match, or from across the room with headpho
 | "Hey Claude, also …" | Continues the last voice agent, with its conversation |
 | "Hey Claude, note / idea / to-do …" or "remind me to …" | Appended to a markdown inbox file |
 | "Hey Claude." *(pause)* | Chime, then your next sentence (within 8 s) is the request |
+| "Hey Claude, show me …" or "pull up …" | The open Brain page runs that question through its Ask view |
+| "Hey Claude, pin that" / "go back" / "all panels" | The open Brain page pins the panels it built, returns to Today, or shows all panels |
 
 ## How it works
 
@@ -58,6 +60,7 @@ The first run downloads the Whisper model (~150 MB). Only one listener runs at a
 - `whisper_model`: `tiny.en` is lighter, `small.en` is more accurate. `whisper_threads` caps CPU use.
 - `agent_timeout_s`: how long an agent may run. Defaults to 30 minutes.
 - `vad_aggressiveness`: 0–3, default 3. Lower it if quiet speech is missed.
+- `brain_queue`: where page commands for the open Brain page are written. Defaults to `~/.config/brain/voice.json`.
 - `speak`, `silence_ms`, `follow_window_s`: see `voice.py`.
 
 ### Using it with Brain
@@ -67,6 +70,8 @@ Captures are written as `- 2026-10-28 14:05 · note · text`, the same line form
 ```json
 { "inbox": "~/newbrain/personal-notes/inbox.md", "claude_cwd": "~/newbrain" }
 ```
+
+Page commands ("show me …", "pin that", "go back", "all panels") are not sent to an agent. They are written to `brain_queue` (default `~/.config/brain/voice.json`, the last 10 requests), and the open Brain page picks them up within a couple of seconds and deletes them. Brain reads that file only; it never needs Brain's token.
 
 ## Testing without a mic
 

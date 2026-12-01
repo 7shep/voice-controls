@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -157,6 +158,79 @@ class MicTest(unittest.TestCase):
         got, opened = self.frames_from([[zero] * 10, [b]], 4)
         self.assertEqual((got[-1], opened), (b, 2))
         self.assertEqual(got[:3], [zero] * 3)
+
+
+
+class PageRouteTest(unittest.TestCase):
+    def test_page_commands(self):
+        for said in ("pin that", "Pin those.", "pin it", "pin them!"):
+            self.assertEqual(voice.route(said), ("page", "pin"), said)
+        for said in ("back", "go back", "Back to today.", "today", "show me today", "show today"):
+            self.assertEqual(voice.route(said), ("page", "today"), said)
+        for said in ("all panels", "show me everything", "show everything", "show all panels"):
+            self.assertEqual(voice.route(said), ("page", "all"), said)
+
+    def test_view_requests(self):
+        self.assertEqual(voice.route("show me exam week"), ("view", "exam week"))
+        self.assertEqual(voice.route("pull up, the calc notes"), ("view", "the calc notes"))
+        self.assertEqual(voice.route("put up my lab schedule."), ("view", "my lab schedule."))
+
+    def test_other_phrasings_are_not_hijacked(self):
+        self.assertEqual(voice.route("open the readme"), ("claude", "open the readme", False))
+        self.assertEqual(voice.route("show the diff to Matt"), ("claude", "show the diff to Matt", False))
+        self.assertEqual(voice.route("show me"), ("claude", "show me", False))
+
+
+class QueuePageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "sub", "voice.json")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_writes_entries_and_leaves_no_tmp_file(self):
+        voice.queue_page(self.path, "pin")
+        voice.queue_page(self.path, "view", "  exam   week ")
+        entries = self.read()
+        self.assertEqual([e["cmd"] for e in entries], ["pin", "view"])
+        self.assertEqual(entries[1]["q"], "exam week")
+        self.assertEqual(len(entries[0]["id"]), 32)
+        self.assertIsInstance(entries[0]["at"], float)
+        self.assertFalse(os.path.exists(self.path + ".tmp"))
+
+    def test_keeps_last_ten(self):
+        for i in range(12):
+            voice.queue_page(self.path, "view", "q%d" % i)
+        self.assertEqual([e["q"] for e in self.read()], ["q%d" % i for i in range(2, 12)])
+
+    def test_trims_question_to_300(self):
+        voice.queue_page(self.path, "view", "x" * 1000)
+        self.assertEqual(len(self.read()[0]["q"]), 300)
+
+    def test_survives_invalid_existing_file(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        voice.queue_page(self.path, "all")
+        self.assertEqual([e["cmd"] for e in self.read()], ["all"])
+
+    def test_handler_queues_and_dry_run_does_not(self):
+        cfg = voice.load_config(None)
+        cfg["brain_queue"] = self.path
+        cfg["speak"] = False
+        h = voice.Handler(cfg)
+        h.text("Hey Claude, show me exam week")
+        h.text("Hey Claude, pin that")
+        self.assertEqual([(e["cmd"], e["q"]) for e in self.read()], [("view", "exam week"), ("pin", "")])
+        dry = voice.Handler(cfg, dry_run=True)
+        dry.text("Hey Claude, all panels")
+        self.assertEqual(len(self.read()), 2)
 
 
 if __name__ == "__main__":
