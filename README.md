@@ -12,6 +12,11 @@ I wanted to hand off tasks while mid-match, or from across the room with headpho
 | "Hey Claude." *(pause)* | Chime, then your next sentence (within 8 s) is the request |
 | "Hey Claude, show me …" or "pull up …" | The open Brain page runs that question through its Ask view |
 | "Hey Claude, pin that" / "go back" / "all panels" | The open Brain page pins the panels it built, returns to Today, or shows all panels |
+| "Hey Claude, agent …" or "task …" | Always starts an agent, even when Brain is the default |
+| "Hey Claude, stop" / "never mind" | Does nothing (a quick way out after a mis-trigger) |
+
+With `"default_route": "brain"`, any other request goes to the open Brain page instead of an agent. Add
+`"speak": false` and nothing is read aloud: agents' results show under Brain's ask bar instead.
 
 ## How it works
 
@@ -61,6 +66,7 @@ The first run downloads the Whisper model (~150 MB). Only one listener runs at a
 - `agent_timeout_s`: how long an agent may run. Defaults to 30 minutes.
 - `vad_aggressiveness`: 0–3, default 3. Lower it if quiet speech is missed.
 - `brain_queue`: where page commands for the open Brain page are written. Defaults to `~/.config/brain/voice.json`.
+- `default_route`: `"claude"` (default) starts an agent for anything that isn't a capture or page command; `"brain"` asks the open Brain page instead.
 - `speak`, `silence_ms`, `follow_window_s`: see `voice.py`.
 
 ### Using it with Brain

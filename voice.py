@@ -5,6 +5,8 @@ Listens on the mic, cuts speech into utterances with WebRTC VAD, transcribes eac
 faster-whisper, and acts only on utterances that start with the wake phrase:
   "hey claude, note/idea/todo ..."  -> appended to a markdown inbox
   "hey claude, also ..."            -> continues the last voice agent
+  "hey claude, show me ..."         -> Brain's open page asks it (default_route "brain": anything else does too)
+  "hey claude, agent ..."           -> always an agent
   "hey claude, <anything else>"     -> a new headless Claude Code agent (claude -p)
 Agents run with no window, so nothing takes focus from your game; each one's short summary is read aloud when it
 finishes.
@@ -56,6 +58,7 @@ DEFAULTS = {
     "speak": True,
     "max_spoken_chars": 400,
     "brain_queue": "~/.config/brain/voice.json",  # Brain's open page reads this file for "show me ...", "pin that", ...
+    "default_route": "claude",     # "brain": any other request asks Brain's open page; start agents with "agent ..."
 }
 
 VOICE_NOTE = ("This task was dictated by voice and transcribed automatically, so words may be misheard. If the request "
@@ -70,6 +73,8 @@ FOLLOW = re.compile(r"^(?:also|and|follow\s+up|continue)\b[\s,.:;-]*", re.I)
 PAGE = re.compile(r"^(?:(?P<pin>pin\s+(?:that|those|it|them))|(?P<today>go\s+back|back\s+to\s+today|back|show\s+me\s+today|show\s+today|today)"
                   r"|(?P<all>show\s+me\s+everything|show\s+everything|show\s+all\s+panels|all\s+panels))[\s.!?]*$", re.I)
 VIEW = re.compile(r"^(?:show\s+me|pull\s+up|put\s+up)\b[\s,.:;-]*(.*)$", re.I | re.S)
+AGENT = re.compile(r"^(?:agent|task)\b[\s,.:;-]*(.*)$", re.I | re.S)
+CANCEL = re.compile(r"^(?:stop|cancel|never\s*mind)[\s.!?]*$", re.I)
 
 log = logging.getLogger("voice")
 
@@ -93,9 +98,12 @@ def parse_wake(text):
     return text[m.end():].strip()
 
 
-def route(request):
-    """("capture", kind, text) | ("page", cmd) with cmd pin/today/all | ("view", question) | ("claude", prompt, follow_up)."""
+def route(request, default="claude"):
+    """("capture", kind, text) | ("cancel",) | ("page", cmd) with cmd pin/today/all | ("view", question) |
+    ("claude", prompt, follow_up). default "brain" sends anything unmatched to Brain's page instead of an agent."""
     request = request.strip()
+    if CANCEL.match(request):
+        return ("cancel",)
     m = REMIND.match(request)
     if m and m.group(1).strip():
         return ("capture", "todo", m.group(1).strip())
@@ -103,16 +111,19 @@ def route(request):
     if m and m.group(2).strip():
         kind = m.group(1).lower()
         return ("capture", "todo" if kind.startswith("to") else kind, m.group(2).strip())
+    m = AGENT.match(request)
+    if m and m.group(1).strip():
+        return ("claude", m.group(1).strip(), False)
     m = PAGE.match(request)
     if m:
         return ("page", m.lastgroup)
     m = VIEW.match(request)
     if m and m.group(1).strip():
         return ("view", m.group(1).strip())
-    m = FOLLOW.match(request)
+    m = FOLLOW.match(request) if default != "brain" else None  # on Brain, "and what about Friday?" is a question
     if m and request[m.end():].strip():
         return ("claude", request[m.end():].strip(), True)
-    return ("claude", request, False)
+    return ("view", request) if default == "brain" else ("claude", request, False)
 
 
 def queue_page(path, cmd, q=""):
@@ -253,15 +264,21 @@ class Agents:
             with self.lock:
                 self.last = session or self.last
             log.info("agent %s finished: %s", session, reply)
-            self.speaker.say(reply)
+            self.report(reply)
         except subprocess.TimeoutExpired as e:  # its str() is the whole argv, system prompt included
             log.warning("agent timed out after %ss: %s", e.timeout, prompt)
             chime(*ERROR_TONE)
-            self.speaker.say("%s %s" % (spoken(agent_name(prompt)), failure(e)))
+            self.report("%s %s" % (spoken(agent_name(prompt)), failure(e)))
         except Exception as e:
             log.exception("agent failed: %s", prompt)
             chime(*ERROR_TONE)
-            self.speaker.say("%s %s" % (spoken(agent_name(prompt)), failure(e)))
+            self.report("%s %s" % (spoken(agent_name(prompt)), failure(e)))
+
+    def report(self, text):
+        """Read the result aloud, or with speech off and Brain as the default, show it on Brain's open page."""
+        self.speaker.say(text)
+        if not self.cfg.get("speak", True) and self.cfg.get("default_route") == "brain":
+            queue_page(self.cfg["brain_queue"], "done", text)
 
     def ask(self, prompt, resume):
         """(session id, final reply) from one headless run; resume continues that session."""
@@ -306,9 +323,9 @@ class Handler:
             chime(*WAKE_TONE)
             return ("wake",)
         self.awaiting = 0.0
-        action = route(request)
+        action = route(request, self.cfg["default_route"])
         print("->", action)
-        if self.dry_run:
+        if self.dry_run or action[0] == "cancel":
             return action
         chime(*OK_TONE)
         if action[0] == "capture":

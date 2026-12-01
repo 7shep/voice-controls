@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,16 @@ class AgentTest(unittest.TestCase):
             voice.chime = chime
         self.assertEqual(said, ["check the build timed out after 30 minutes"])
         self.assertNotIn(voice.VOICE_NOTE, "\n".join(logs.output))
+
+    def test_silent_brain_mode_puts_the_result_on_the_page(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "voice.json")
+        agents = voice.Agents({"speak": False, "default_route": "brain", "brain_queue": path}, voice.Speaker(False, 400))
+        agents.ask = lambda prompt, resume: ("s1", "Tests pass.")
+        agents._run("run the tests", False, None)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual([(e["cmd"], e["q"]) for e in json.load(f)], [("done", "Tests pass.")])
 
 
 class InboxTest(unittest.TestCase):
@@ -179,6 +190,19 @@ class PageRouteTest(unittest.TestCase):
         self.assertEqual(voice.route("open the readme"), ("claude", "open the readme", False))
         self.assertEqual(voice.route("show the diff to Matt"), ("claude", "show the diff to Matt", False))
         self.assertEqual(voice.route("show me"), ("claude", "show me", False))
+
+    def test_brain_default_route(self):
+        self.assertEqual(voice.route("what's overdue?", "brain"), ("view", "what's overdue?"))
+        self.assertEqual(voice.route("open up my ideas", "brain"), ("view", "open up my ideas"))
+        self.assertEqual(voice.route("and what about Friday?", "brain"), ("view", "and what about Friday?"))
+        self.assertEqual(voice.route("agent, run the tests", "brain"), ("claude", "run the tests", False))
+        self.assertEqual(voice.route("note buy milk", "brain"), ("capture", "note", "buy milk"))
+        self.assertEqual(voice.route("what's overdue?"), ("claude", "what's overdue?", False))  # default unchanged
+
+    def test_cancel(self):
+        for said in ("stop", "Stop.", "cancel", "never mind", "nevermind!"):
+            self.assertEqual(voice.route(said), ("cancel",), said)
+        self.assertEqual(voice.route("stop the build"), ("claude", "stop the build", False))
 
 
 class QueuePageTest(unittest.TestCase):
