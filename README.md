@@ -77,7 +77,7 @@ Captures are written as `- 2026-10-28 14:05 · note · text`, the same line form
 { "inbox": "~/newbrain/personal-notes/inbox.md", "claude_cwd": "~/newbrain" }
 ```
 
-Page commands ("show me …", "pin that", "go back", "all panels") are not sent to an agent. They are written to `brain_queue` (default `~/.config/brain/voice.json`, the last 10 requests), and the open Brain page picks them up within a couple of seconds and deletes them. Brain reads that file only; it never needs Brain's token.
+Page commands ("show me …", "pin that", "go back", "all panels") are not sent to an agent. They are written to `brain_queue` (default `~/.config/brain/voice.json`, the last 10 requests), and every open Brain tab picks them up within a couple of seconds and acts on each one once. Brain only reads that file; it never needs Brain's token.
 
 ## Testing without a mic
 
