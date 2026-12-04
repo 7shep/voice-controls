@@ -37,6 +37,7 @@ FRAME = RATE * FRAME_MS // 1000  # samples per VAD frame
 GATE_S = 3                        # seconds transcribed to look for the wake phrase
 PHRASE_GAP_MS = 300               # a pause this long starts a new phrase, which is checked for the wake phrase
 MIN_VOICED = 12                   # phrases with less speech than this (~0.36 s) are not checked
+PREROLL_MS = 1500                 # audio kept from before the wake model fires, so Whisper hears "hey claude" too
 STALL_S = 3                       # no mic audio (or only exact zeros) for this long reopens the mic
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # keep child processes from stealing focus on Windows
 PID_FILE = os.path.join(HERE, "voice.pid")
@@ -59,6 +60,8 @@ DEFAULTS = {
     "max_spoken_chars": 400,
     "brain_queue": "~/.config/brain/voice.json",  # Brain's open page reads this file for "show me ...", "pin that", ...
     "default_route": "claude",     # "brain": any other request asks Brain's open page; start agents with "agent ..."
+    "wake_model": None,            # openWakeWord .onnx for "hey claude"; None = Whisper checks every phrase (more CPU)
+    "wake_threshold": 0.5,         # wake model score (0-1) that counts as hearing the wake phrase
 }
 
 VOICE_NOTE = ("This task was dictated by voice and transcribed automatically, so words may be misheard. If the request "
@@ -87,13 +90,19 @@ def load_config(path):
     cfg["inbox"] = os.path.expanduser(cfg["inbox"] or os.path.join(HERE, "inbox.md"))
     cfg["claude_cwd"] = os.path.expanduser(cfg["claude_cwd"] or "~")
     cfg["brain_queue"] = os.path.expanduser(cfg["brain_queue"])
+    if cfg["wake_model"]:
+        cfg["wake_model"] = os.path.join(HERE, os.path.expanduser(cfg["wake_model"]))  # relative to this script
+        if not os.path.exists(cfg["wake_model"]):  # keep listening (the costlier way) rather than die at sign-in
+            log.warning("wake_model %s not found; Whisper will check every phrase", cfg["wake_model"])
+            print("wake_model %s not found; Whisper will check every phrase" % cfg["wake_model"])
+            cfg["wake_model"] = None
     return cfg
 
 
-def parse_wake(text):
+def parse_wake(text, lead=20):
     """The request after the wake phrase, "" for a bare wake phrase, or None when it wasn't addressed to Claude."""
     m = WAKE.search(text)
-    if not m or m.start() > 20:  # allow a little lead-in ("uh, hey claude") but not a mid-sentence mention
+    if not m or m.start() > lead:  # allow a little lead-in ("uh, hey claude") but not a mid-sentence mention
         return None
     return text[m.end():].strip()
 
@@ -312,7 +321,8 @@ class Handler:
         return time.time() <= self.awaiting
 
     def text(self, transcript):
-        request = parse_wake(transcript)
+        # the wake model's 1.5 s pre-roll can catch the end of the sentence before "hey claude"
+        request = parse_wake(transcript, 40 if self.cfg.get("wake_model") else 20)
         if request is None:
             if time.time() > self.awaiting or not transcript.strip():
                 return None
@@ -448,6 +458,63 @@ def listen(model, handler, stream):
                 handler.text(transcript)
 
 
+def rising(score, threshold):
+    """frame -> True on the frame a score first reaches threshold; it must drop below again before firing again."""
+    above = [False]
+
+    def fired(frame):
+        was, above[0] = above[0], score(frame) >= threshold
+        return above[0] and not was
+    return fired
+
+
+def load_wake(cfg):
+    """The always-on wake check: the openWakeWord model at cfg["wake_model"] scoring every frame (~4% of one core)."""
+    import numpy as np
+    import openwakeword.utils
+    from openwakeword.model import Model
+    openwakeword.utils.download_models(["(none)"])  # no such model: fetches only the feature models, once
+    print("loading wake model %s..." % cfg["wake_model"])
+    model = Model(wakeword_models=[cfg["wake_model"]], inference_framework="onnx")
+    return rising(lambda f: max(model.predict(np.frombuffer(f, np.int16)).values()), cfg["wake_threshold"])
+
+
+def wake_utterances(frames, cfg, fired, expecting, is_speech=None):
+    """Yields the utterances worth transcribing: from PREROLL_MS before the wake model fires (or, right after a bare
+    "hey claude", from when speech starts) until silence_ms of silence. Other speech never reaches Whisper."""
+    if is_speech is None:
+        import webrtcvad
+        vad = webrtcvad.Vad(cfg["vad_aggressiveness"])
+        is_speech = lambda f: vad.is_speech(f, RATE)  # noqa: E731
+    pre = collections.deque(maxlen=PREROLL_MS // FRAME_MS)
+    recent = collections.deque(maxlen=10)
+    end_frames = cfg["silence_ms"] // FRAME_MS
+    max_frames = cfg["max_utterance_s"] * 1000 // FRAME_MS
+    buf, silent = None, 0
+    for f in frames:
+        speech, hit = is_speech(f), fired(f)  # the wake model sees every frame so its audio stays continuous
+        if buf is None:
+            pre.append(f)
+            recent.append(speech)
+            if hit or (expecting() and sum(recent) >= 6):
+                buf, silent = list(pre), 0
+                recent.clear()
+            continue
+        buf.append(f)
+        silent = 0 if speech else silent + 1
+        if silent >= end_frames or len(buf) >= max_frames:
+            yield b"".join(buf)
+            buf = None
+            pre.clear()
+
+
+def listen_wake(model, handler, utterances):
+    """Transcribes each utterance the wake model let through; handler.text drops it unless "hey claude" is in it."""
+    for pcm in utterances:
+        if handler.text(transcribe(model, pcm)) is None:
+            log.info("wake model fired but the transcript had no wake phrase")
+
+
 def read_wav(path):
     import wave
     with wave.open(path, "rb") as w:
@@ -528,7 +595,10 @@ def main():
         f.write(str(os.getpid()))
     model = load_whisper(cfg)
     try:
-        listen(model, handler, phrases(mic_frames(cfg), cfg))
+        if cfg["wake_model"]:
+            listen_wake(model, handler, wake_utterances(mic_frames(cfg), cfg, load_wake(cfg), handler.expecting))
+        else:
+            listen(model, handler, phrases(mic_frames(cfg), cfg))
     except KeyboardInterrupt:
         pass
     except Exception:

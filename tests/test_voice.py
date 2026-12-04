@@ -171,6 +171,66 @@ class MicTest(unittest.TestCase):
         self.assertEqual(got[:3], [zero] * 3)
 
 
+class WakeGateTest(unittest.TestCase):
+    """The wake-model gate, with one-byte frames: b"." is silence, anything else speech, b"W" where the model fires."""
+
+    CFG = {"silence_ms": 3 * voice.FRAME_MS, "max_utterance_s": 30}
+
+    def gate(self, frames, expecting=lambda: False):
+        seen = []
+
+        def fired(f):
+            seen.append(f)
+            return f == b"W"
+        out = list(voice.wake_utterances(frames, self.CFG, fired, expecting, is_speech=lambda f: f != b"."))
+        self.assertEqual(seen, frames)  # the model hears every frame, recording or not
+        return out
+
+    def test_speech_without_the_wake_word_is_never_transcribed(self):
+        self.assertEqual(self.gate([b"s"] * 200 + [b"."] * 10), [])
+
+    def test_wake_records_from_the_preroll_to_silence(self):
+        self.assertEqual(self.gate([b"a", b"b", b"W", b"c", b".", b"d", b".", b".", b".", b"e"]), [b"abWc.d..."])
+
+    def test_preroll_is_capped(self):
+        n = voice.PREROLL_MS // voice.FRAME_MS
+        out = self.gate([b"x"] * 10 + [b"p"] * (n - 1) + [b"W", b".", b".", b"."])
+        self.assertEqual(out, [b"p" * (n - 1) + b"W..."])
+
+    def test_bare_wake_lets_the_next_utterance_through(self):
+        out = self.gate([b"."] * 5 + [b"s"] * 6 + [b"."] * 3, expecting=lambda: True)
+        self.assertEqual(out, [b"." * 5 + b"s" * 6 + b"..."])  # pre-roll from before speech started, then the request
+
+    def test_fires_once_per_rising_edge(self):
+        scores = iter([0.1, 0.6, 0.7, 0.2, 0.9, 0.5])
+        fired = voice.rising(lambda f: next(scores), 0.5)
+        self.assertEqual([fired(b"") for _ in range(6)], [False, True, False, False, True, False])
+
+    def test_false_trigger_is_dropped_and_bare_wake_still_works(self):
+        cfg = dict(voice.load_config(None), wake_model="hey_claude.onnx")
+        h = voice.Handler(cfg, dry_run=True)
+        heard = iter(["nice shot, cloud's pretty", "uh push B they're rotating, hey Claude.", "note buy milk", "gg"])
+        transcribe, voice.transcribe = voice.transcribe, lambda model, pcm: next(heard)
+        got = []
+        text, h.text = h.text, lambda t: got.append(text(t)) or got[-1]
+        try:
+            voice.listen_wake(None, h, [b""] * 4)
+        finally:
+            voice.transcribe = transcribe
+        self.assertEqual(got, [None, ("wake",), ("capture", "note", "buy milk"), None])
+
+    def test_wake_model_path_is_relative_to_the_script_and_a_missing_one_falls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"wake_model": "voice.py"}')  # any file that exists next to voice.py
+            self.assertEqual(voice.load_config(path)["wake_model"], os.path.join(voice.HERE, "voice.py"))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"wake_model": "no_such_model.onnx"}')
+            self.assertIsNone(voice.load_config(path)["wake_model"])
+        self.assertIsNone(voice.load_config(None)["wake_model"])
+
+
 
 class PageRouteTest(unittest.TestCase):
     def test_page_commands(self):
